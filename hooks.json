@@ -1,0 +1,30 @@
+{
+  "skill-funnel": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-cli.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/hook-cli.mjs",
+            "timeout": 4
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-cli.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="sf-bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="sf-beam" x1="28" y1="28" x2="100" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0E7FF"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#sf-bg)"/>
+  <!-- Tier 1: Wide intake -->
+  <rect x="28" y="30" width="72" height="12" rx="6" fill="url(#sf-beam)" opacity="0.95"/>
+  <!-- Tier 2: Mid filter -->
+  <rect x="38" y="49" width="52" height="12" rx="6" fill="url(#sf-beam)" opacity="0.88"/>
+  <!-- Tier 3: Precision spout -->
+  <path d="M48 68H80L70 84V98L58 92V84L48 68Z" fill="#FFFFFF"/>
+  <!-- Sparkle dot -->
+  <circle cx="94" cy="86" r="5" fill="#38BDF8"/>
+</svg>

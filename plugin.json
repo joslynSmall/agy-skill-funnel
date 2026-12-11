@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "skill-funnel",
+  "displayName": "Skill Funnel",
+  "version": "1.0.0",
+  "description": "Three-tier lazy skill router and schema-aware lazy MCP guide: L1 path/subdir/guard, L2 explicit/regex triggers, L3 BM25 + TypeSafe Jev semantic reranking.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Show active lazy skills, reranker status, and indexed lazy MCP tools",
+    "Search my lazy skill catalog for deployment or code review workflows",
+    "Find which lazy MCP server and tool matches my current task"
+  ],
+  "author": {
+    "name": "joslynSmall",
+    "url": "https://github.com/joslynSmall"
+  },
+  "homepage": "https://github.com/joslynSmall/agy-skill-funnel#readme",
+  "repository": "https://github.com/joslynSmall/agy-skill-funnel",
+  "license": "MIT",
+  "keywords": [
+    "skills",
+    "lazy-loading",
+    "routing",
+    "mcp",
+    "hooks",
+    "jev",
+    "bm25"
+  ]
+}

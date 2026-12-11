@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "router": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
+      ],
+      "tools": {
+        "skill_search": {
+          "eager": true
+        },
+        "skill_load": {
+          "eager": true
+        },
+        "skill_status": {
+          "eager": true
+        },
+        "mcp_hint_search": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
