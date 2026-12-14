@@ -9,6 +9,7 @@ import {
   matchL2ExplicitOrTrigger,
   rankByBm25,
   rankMcpTools,
+  stripNegativeScopeClauses,
 } from "./matcher.mjs";
 import { rerankCandidates } from "./reranker.mjs";
 import { isLowSignalPrompt, sanitizePromptForExternal, stripLeadingModeSlash } from "./sanitizer.mjs";
@@ -501,7 +502,8 @@ export async function routeHookEvent(payload, config, index) {
     const bm25Hits = rankByBm25(
       routingPrompt,
       eligibleSkills,
-      (skill) => `${skill.id} ${skill.name} ${skill.description} ${skill.whenToUse}`,
+      (skill) =>
+        `${skill.id} ${skill.name} ${stripNegativeScopeClauses(skill.description)} ${stripNegativeScopeClauses(skill.whenToUse)}`,
       config.candidateLimit,
     );
 
@@ -593,9 +595,17 @@ export async function routeHookEvent(payload, config, index) {
         }
       } else if (bm25Hits.length > 0) {
         const minFallbackScore = config.bm25FallbackMinScore ?? 5.0;
-        const qualified = bm25Hits.filter(
-          (entry) => entry.exactIdMatch || (entry.score >= minFallbackScore && (entry.matchedTerms || 0) >= 2),
-        );
+        // Scale the 2-term fallback floor with catalog size so large bilingual catalogs
+        // cannot pass on two generic words with inflated IDF, while small catalogs keep working.
+        const maxCatalogIdf = Math.log(1 + (Math.max(1, eligibleSkills.length) - 0.5) / 1.5);
+        const twoTermMinScore = Math.max(minFallbackScore, maxCatalogIdf * 2.0);
+        const qualified = bm25Hits.filter((entry) => {
+          if (entry.exactIdMatch) return true;
+          const ind = entry.independentMatches ?? entry.matchedTerms ?? 0;
+          if (ind >= 3) return entry.score >= minFallbackScore;
+          if (ind === 2) return entry.score >= twoTermMinScore;
+          return false;
+        });
         const topScore = qualified[0]?.score || 0;
         const fallbackTop = qualified
           .slice(0, 2)

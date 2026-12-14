@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadConfig } from "./lib/config.mjs";
 import { buildIndex, loadSkillBody } from "./lib/indexer.mjs";
-import { rankByBm25, rankMcpTools } from "./lib/matcher.mjs";
+import { rankByBm25, rankMcpTools, stripNegativeScopeClauses } from "./lib/matcher.mjs";
 import { rerankCandidates } from "./lib/reranker.mjs";
 import { routeHookEvent } from "./lib/router.mjs";
 import { sanitizePromptForExternal } from "./lib/sanitizer.mjs";
@@ -159,7 +159,8 @@ async function handleToolCall(name, args = {}) {
     const bm25 = rankByBm25(
       query,
       index.skills,
-      (skill) => `${skill.id} ${skill.name} ${skill.description} ${skill.whenToUse} ${(skill.paths || []).join(" ")}`,
+      (skill) =>
+        `${skill.id} ${skill.name} ${stripNegativeScopeClauses(skill.description)} ${stripNegativeScopeClauses(skill.whenToUse)} ${(skill.paths || []).join(" ")}`,
       Math.max(limit, config.candidateLimit),
     );
     const candidates =

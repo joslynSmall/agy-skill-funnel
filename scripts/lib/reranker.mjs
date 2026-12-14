@@ -1,6 +1,269 @@
+import http from "node:http";
+import https from "node:https";
+import tls from "node:tls";
+
 const RERANK_CACHE_TTL_MS = 5 * 60 * 1000;
 const RERANK_CACHE_MAX = 64;
 const rerankCache = new Map();
+
+function normalizeHostname(host) {
+  return String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+}
+
+export function isLoopbackHost(hostname) {
+  const h = normalizeHostname(hostname);
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h.endsWith(".localhost");
+}
+
+export function isNoProxyTarget(targetUrl, noProxyRaw = process.env.NO_PROXY || process.env.no_proxy || "") {
+  const urlObj = typeof targetUrl === "string" ? new URL(targetUrl) : targetUrl;
+  const host = normalizeHostname(urlObj.hostname);
+  if (!host || isLoopbackHost(host)) return true;
+
+  const targetPort = urlObj.port || (urlObj.protocol === "https:" ? "443" : "80");
+  const entries = String(noProxyRaw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const rawEntry of entries) {
+    if (rawEntry === "*") return true;
+    let entryHost = rawEntry;
+    let entryPort = "";
+    const bracketMatch = rawEntry.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (bracketMatch) {
+      entryHost = bracketMatch[1];
+      entryPort = bracketMatch[2] || "";
+    } else {
+      const colonIdx = rawEntry.lastIndexOf(":");
+      if (colonIdx > 0 && rawEntry.indexOf(":") === colonIdx) {
+        entryHost = rawEntry.slice(0, colonIdx);
+        entryPort = rawEntry.slice(colonIdx + 1);
+      }
+    }
+    if (entryPort && entryPort !== targetPort) continue;
+    const normalized = normalizeHostname(entryHost).replace(/^\*\./, ".");
+    if (!normalized) continue;
+    if (normalized.startsWith(".")) {
+      const bare = normalized.slice(1);
+      if (host === bare || host.endsWith(normalized)) return true;
+    } else if (host === normalized || host.endsWith(`.${normalized}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveProxyForUrl(targetUrl, env = process.env) {
+  let urlObj;
+  try {
+    urlObj = typeof targetUrl === "string" ? new URL(targetUrl) : targetUrl;
+  } catch {
+    return null;
+  }
+  if (isNoProxyTarget(urlObj, env.NO_PROXY || env.no_proxy || "")) {
+    return null;
+  }
+  const raw =
+    urlObj.protocol === "https:"
+      ? env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy || ""
+      : urlObj.protocol === "http:"
+        ? env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy || ""
+        : "";
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  try {
+    const withProto = trimmed.includes("://") ? trimmed : `http://${trimmed}`;
+    const proxyUrl = new URL(withProto);
+    if (proxyUrl.protocol !== "http:" && proxyUrl.protocol !== "https:") {
+      return null;
+    }
+    return proxyUrl;
+  } catch {
+    return null;
+  }
+}
+
+function buildProxyAuthHeader(proxyUrl) {
+  if (!proxyUrl.username && !proxyUrl.password) return "";
+  const user = decodeURIComponent(proxyUrl.username || "");
+  const pass = decodeURIComponent(proxyUrl.password || "");
+  return `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+}
+
+function postJsonViaProxy(targetUrl, proxyUrl, { headers, body, timeoutMs }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let connectReq = null;
+    let rawSocket = null;
+    let tlsSocket = null;
+    let mainReq = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { mainReq?.destroy(); } catch {}
+      try { tlsSocket?.destroy(); } catch {}
+      try { rawSocket?.destroy(); } catch {}
+      try { connectReq?.destroy(); } catch {}
+      rejectPromise(err);
+    };
+
+    const finish = (statusCode, rawBody) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { tlsSocket?.destroy(); } catch {}
+      try { rawSocket?.destroy(); } catch {}
+      resolvePromise({
+        ok: statusCode >= 200 && statusCode < 300,
+        status: statusCode,
+        async json() {
+          return JSON.parse(rawBody);
+        },
+        async text() {
+          return rawBody;
+        },
+      });
+    };
+
+    const timer = setTimeout(() => {
+      const err = new Error("Request timed out");
+      err.name = "AbortError";
+      fail(err);
+    }, timeoutMs);
+
+    const payloadBuf = Buffer.from(body, "utf8");
+    const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === "https:" ? 443 : 80);
+    const proxyAuth = buildProxyAuthHeader(proxyUrl);
+    const proxyTransport = proxyUrl.protocol === "https:" ? https : http;
+
+    const attachResponse = (req) => {
+      req.on("response", (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk));
+        res.on("end", () => {
+          finish(res.statusCode || 0, Buffer.concat(chunks).toString("utf8"));
+        });
+        res.on("error", fail);
+      });
+      req.on("error", fail);
+    };
+
+    if (targetUrl.protocol === "http:") {
+      const reqHeaders = {
+        ...headers,
+        Host: targetUrl.host,
+        Connection: "close",
+        "Content-Length": String(payloadBuf.length),
+      };
+      if (proxyAuth) reqHeaders["Proxy-Authorization"] = proxyAuth;
+      mainReq = proxyTransport.request({
+        hostname: normalizeHostname(proxyUrl.hostname),
+        port: proxyPort,
+        method: "POST",
+        path: targetUrl.href,
+        headers: reqHeaders,
+        agent: false,
+      });
+      attachResponse(mainReq);
+      mainReq.end(payloadBuf);
+      return;
+    }
+
+    const targetHost = normalizeHostname(targetUrl.hostname);
+    const targetPort = Number(targetUrl.port) || 443;
+    const authority = targetHost.includes(":") ? `[${targetHost}]:${targetPort}` : `${targetHost}:${targetPort}`;
+    const connectHeaders = { Host: authority };
+    if (proxyAuth) connectHeaders["Proxy-Authorization"] = proxyAuth;
+
+    connectReq = proxyTransport.request({
+      hostname: normalizeHostname(proxyUrl.hostname),
+      port: proxyPort,
+      method: "CONNECT",
+      path: authority,
+      headers: connectHeaders,
+      agent: false,
+    });
+
+    connectReq.on("connect", (res, socket, head) => {
+      rawSocket = socket;
+      if (settled) {
+        socket.destroy();
+        return;
+      }
+      if (res.statusCode !== 200) {
+        fail(new Error(`Proxy CONNECT failed with HTTP ${res.statusCode}`));
+        return;
+      }
+      if (head && head.length > 0) {
+        socket.unshift(head);
+      }
+      tlsSocket = tls.connect({
+        socket,
+        servername: targetHost,
+      });
+      tlsSocket.on("error", fail);
+
+      // Use http.request WITHOUT agent:false so Node invokes our createConnection
+      // and writes directly onto the established proxy TLS tunnel instead of opening a direct socket.
+      mainReq = http.request({
+        hostname: targetHost,
+        port: targetPort,
+        method: "POST",
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        headers: {
+          ...headers,
+          Host: targetUrl.host,
+          Connection: "close",
+          "Content-Length": String(payloadBuf.length),
+        },
+        createConnection: () => tlsSocket,
+      });
+      attachResponse(mainReq);
+      mainReq.end(payloadBuf);
+    });
+
+    connectReq.on("error", fail);
+    connectReq.end();
+  });
+}
+
+async function postJson(url, { headers, body, timeoutMs }, env = process.env) {
+  const targetUrl = new URL(url);
+  const proxyUrl = resolveProxyForUrl(targetUrl, env);
+  if (proxyUrl) {
+    return postJsonViaProxy(targetUrl, proxyUrl, { headers, body, timeoutMs });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers,
+      body,
+      signal: controller.signal,
+    });
+    const rawBody = await response.text();
+    return {
+      ok: response.ok,
+      status: response.status,
+      async json() {
+        return JSON.parse(rawBody);
+      },
+      async text() {
+        return rawBody;
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function buildRerankCacheKey(provider, model, query, candidates) {
   const ids = candidates.map((c) => c.id).join(",");
@@ -103,12 +366,8 @@ async function rerankWithTypeSafeJev(query, candidates, config) {
     candidate_skills: compactCandidates.map((c) => ({ key: c.wireKey, id: c.id, summary: c.summary })),
   };
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), config.rerankTimeoutMs);
-
   try {
-    const response = await fetch(url, {
-      method: "POST",
+    const response = await postJson(url, {
       headers: {
         Authorization: `Bearer ${apiKey}`,
         Accept: "application/json",
@@ -119,7 +378,7 @@ async function rerankWithTypeSafeJev(query, candidates, config) {
         state,
         questions,
       }),
-      signal: controller.signal,
+      timeoutMs: config.rerankTimeoutMs,
     });
 
     if (!response.ok) {
@@ -193,8 +452,6 @@ async function rerankWithTypeSafeJev(query, candidates, config) {
       existsProb: null,
       ranked: [],
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -217,15 +474,11 @@ async function rerankWithOpenAiCompatible(query, candidates, config) {
     .map((c) => `- ${c.id}: ${(c.searchSummary || c.description || c.name).slice(0, 260)}`)
     .join("\n");
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), config.rerankTimeoutMs);
-
   try {
     const headers = { "Content-Type": "application/json" };
     if (config.localLlmApiKey) headers.Authorization = `Bearer ${config.localLlmApiKey}`;
 
-    const response = await fetch(url, {
-      method: "POST",
+    const response = await postJson(url, {
       headers,
       body: JSON.stringify({
         model: config.localLlmModel,
@@ -244,7 +497,7 @@ async function rerankWithOpenAiCompatible(query, candidates, config) {
           },
         ],
       }),
-      signal: controller.signal,
+      timeoutMs: config.rerankTimeoutMs,
     });
 
     if (!response.ok) {
@@ -304,8 +557,6 @@ async function rerankWithOpenAiCompatible(query, candidates, config) {
       existsProb: null,
       ranked: [],
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 

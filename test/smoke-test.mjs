@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +15,12 @@ const { parseSkillMarkdown } = await import(
 );
 const { formatStatuslineSummary } = await import(
   pathToFileURL(join(pluginRoot, "scripts", "lib", "session-store.mjs")).href
+);
+const { stripNegativeScopeClauses } = await import(
+  pathToFileURL(join(pluginRoot, "scripts", "lib", "matcher.mjs")).href
+);
+const { isNoProxyTarget, rerankCandidates, resolveProxyForUrl } = await import(
+  pathToFileURL(join(pluginRoot, "scripts", "lib", "reranker.mjs")).href
 );
 
 // 1. Sanitizer, YAML brace-list parser, statusline control-char stripping & low-signal gate
@@ -611,6 +618,191 @@ try {
     "Mentioning compaction_summary inside USER_MESSAGE must NOT falsely trigger compaction reset",
   );
   console.log("10. Concurrent PreToolUse lock & transcript compaction precision OK");
+
+  // 11. Proxy resolution, NO_PROXY / loopback bypass, and proxied reranker transport
+  assert.equal(
+    resolveProxyForUrl("https://api.typesafe.ai/v1/systemone", { HTTPS_PROXY: "http://127.0.0.1:7897" })?.href,
+    "http://127.0.0.1:7897/",
+    "HTTPS target should honor HTTPS_PROXY",
+  );
+  assert.equal(
+    resolveProxyForUrl("http://127.0.0.1:11434/v1/chat/completions", { HTTP_PROXY: "http://127.0.0.1:7897" }),
+    null,
+    "Loopback local LLM target must always bypass proxy",
+  );
+  assert.equal(
+    isNoProxyTarget("https://internal.corp.local/v1", "localhost,.corp.local"),
+    true,
+    "NO_PROXY domain suffix must bypass proxy",
+  );
+
+  let proxyHits = 0;
+  let connectHits = 0;
+  const mockProxy = http.createServer((req, res) => {
+    proxyHits += 1;
+    let reqBody = "";
+    req.on("data", (chunk) => (reqBody += chunk));
+    req.on("end", () => {
+      assert.ok(req.url.startsWith("http://rerank.test.invalid/"), `Proxy should receive absolute URI, got ${req.url}`);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({ exists: true, scores: { "git-commit-demo": 0.91 } }),
+              },
+            },
+          ],
+        }),
+      );
+    });
+  });
+  mockProxy.on("connect", (req, clientSocket) => {
+    connectHits += 1;
+    assert.equal(req.url, "secure-rerank.test.invalid:443", "HTTPS target must tunnel via proxy CONNECT");
+    clientSocket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+    clientSocket.destroy();
+  });
+  await new Promise((r) => mockProxy.listen(0, "127.0.0.1", r));
+  const proxyAddr = mockProxy.address();
+  const prevHttpProxy = process.env.HTTP_PROXY;
+  const prevHttpsProxy = process.env.HTTPS_PROXY;
+  const prevNoProxy = process.env.NO_PROXY;
+  try {
+    process.env.HTTP_PROXY = `http://127.0.0.1:${proxyAddr.port}`;
+    process.env.HTTPS_PROXY = `http://127.0.0.1:${proxyAddr.port}`;
+    process.env.NO_PROXY = "localhost,127.0.0.1,::1";
+    const proxiedRes = await rerankCandidates(
+      "generate git commit message",
+      [{ id: "git-commit-demo", name: "git-commit-demo", searchSummary: "Generate conventional git commit messages" }],
+      {
+        rerankProvider: "openai-compatible",
+        localLlmBaseUrl: "http://rerank.test.invalid/v1",
+        localLlmModel: "mock-mini",
+        localLlmApiKey: "",
+        rerankTimeoutMs: 3000,
+      },
+    );
+    assert.equal(proxiedRes.used, true, `Proxied rerank should succeed, got fallback=${proxiedRes.fallbackReason}`);
+    assert.equal(proxyHits, 1, "HTTP reranker request must traverse HTTP_PROXY");
+    assert.equal(proxiedRes.ranked[0]?.id, "git-commit-demo");
+
+    const httpsTunnelRes = await rerankCandidates(
+      "check https connect tunnel",
+      [{ id: "git-commit-demo", name: "git-commit-demo", searchSummary: "Generate conventional git commit messages" }],
+      {
+        rerankProvider: "jev",
+        typesafeApiKey: "ts-dummy-key",
+        typesafeBaseUrl: "https://secure-rerank.test.invalid",
+        jevModel: "jev-latest",
+        rerankTimeoutMs: 3000,
+      },
+    );
+    assert.equal(connectHits, 1, "HTTPS reranker request must initiate CONNECT through HTTPS_PROXY");
+    assert.equal(httpsTunnelRes.used, false);
+    assert.equal(httpsTunnelRes.fallbackReason, "network_error");
+  } finally {
+    if (prevHttpProxy === undefined) delete process.env.HTTP_PROXY;
+    else process.env.HTTP_PROXY = prevHttpProxy;
+    if (prevHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
+    else process.env.HTTPS_PROXY = prevHttpsProxy;
+    if (prevNoProxy === undefined) delete process.env.NO_PROXY;
+    else process.env.NO_PROXY = prevNoProxy;
+    await new Promise((r) => mockProxy.close(r));
+  }
+  console.log("11. Proxy resolution, loopback/NO_PROXY bypass & proxied rerank transport OK");
+
+  // 12. BM25 negative-clause stripping & CJK 2-gram overlap false-positive suppression
+  assert.ok(
+    !stripNegativeScopeClauses("开发短剧和分集大纲；不含长篇拆书、项目配置或单集写作。").includes("项目配置"),
+    "Negative exclusion clause must be stripped for BM25 indexing",
+  );
+  assert.ok(
+    stripNegativeScopeClauses("开发短剧和分集大纲；不含长篇拆书、项目配置或单集写作。").includes("分集大纲"),
+    "Positive scope description must be preserved",
+  );
+
+  const zhRegressionDir = join(tempRoot, "zh-regression-repo");
+  const zhSkillsRoot = join(zhRegressionDir, ".agents", "lazy-skills");
+  for (const [id, desc] of [
+    [
+      "short-drama-breakdown-demo",
+      "拆解对标短剧或漫剧成片，测量集长、镜长、对白密度与留钩节奏，提炼可借鉴手法并与本项目同尺比对；不直接修改原创项目文档。",
+    ],
+    [
+      "short-drama-develop-demo",
+      "将短剧/漫剧点子整理为改编方案、立项简报、导演阐述与分集大纲；不含长篇拆书、项目配置或单集写作。",
+    ],
+    [
+      "short-drama-assets-demo",
+      "从短剧剧本拆解并维护人物、造型、场景、道具、角色声线设定，写入《视觉设定.md》；不写图片或视频提示词，不负责跨文档审查或媒体生成。",
+    ],
+    ["en-skill-1", "Guides stable API and interface design for backend services."],
+    ["en-skill-2", "Conducts multi-axis code review before merging pull requests."],
+    ["en-skill-3", "Systematic root-cause debugging for test and build failures."],
+    ["en-skill-4", "Optimizes database query latency and indexing strategy."],
+    ["en-skill-5", "Hardens web applications against XSS, CSRF, and injection."],
+  ]) {
+    mkdirSync(join(zhSkillsRoot, id), { recursive: true });
+    writeFileSync(join(zhSkillsRoot, id, "SKILL.md"), `---\nname: ${id}\ndescription: ${desc}\nmode: auto\n---\nbody\n`, "utf8");
+  }
+
+  for (const [cid, devPrompt] of [
+    ["conv-zh-neg-1", "本项目使用了几个数据库源"],
+    ["conv-zh-neg-2", "dev 环境使用的数据库，可以在项目配置个mcp 去连接吗"],
+    ["conv-zh-neg-3", "完善的写入 一个spec文档"],
+  ]) {
+    const res = await runHook(
+      {
+        hookEventName: "PreInvocation",
+        conversationId: cid,
+        invocationNum: 0,
+        initialNumSteps: 1,
+        cwd: zhRegressionDir,
+        workspacePaths: [zhRegressionDir],
+        lastUserInput: devPrompt,
+      },
+      { SKILL_FUNNEL_PROJECT_DIR: zhRegressionDir, PLUGIN_DATA: join(tempRoot, "zh-data"), SKILL_FUNNEL_RERANK_PROVIDER: "none" },
+    );
+    const msg = getInjectedSystemMessage(res);
+    assert.ok(!msg.includes("short-drama-"), `Code dev prompt must NOT trigger short-drama skills: ${devPrompt} -> ${msg}`);
+  }
+
+  const zhPosBreakdown = await runHook(
+    {
+      hookEventName: "PreInvocation",
+      conversationId: "conv-zh-pos-1",
+      invocationNum: 0,
+      initialNumSteps: 1,
+      cwd: zhRegressionDir,
+      workspacePaths: [zhRegressionDir],
+      lastUserInput: "帮我拆解对标这部短剧，测量集长镜长和对白密度",
+    },
+    { SKILL_FUNNEL_PROJECT_DIR: zhRegressionDir, PLUGIN_DATA: join(tempRoot, "zh-data") },
+  );
+  assert.ok(
+    getInjectedSystemMessage(zhPosBreakdown).includes("short-drama-breakdown-demo"),
+    "Genuine short-drama breakdown prompt should still match in BM25 fallback mode",
+  );
+
+  const zhPosAssets = await runHook(
+    {
+      hookEventName: "PreInvocation",
+      conversationId: "conv-zh-pos-2",
+      invocationNum: 0,
+      initialNumSteps: 1,
+      cwd: zhRegressionDir,
+      workspacePaths: [zhRegressionDir],
+      lastUserInput: "从短剧剧本拆解角色人物造型场景道具做视觉设定",
+    },
+    { SKILL_FUNNEL_PROJECT_DIR: zhRegressionDir, PLUGIN_DATA: join(tempRoot, "zh-data") },
+  );
+  assert.ok(
+    getInjectedSystemMessage(zhPosAssets).includes("short-drama-assets-demo"),
+    "Genuine short-drama assets prompt should still match in BM25 fallback mode",
+  );
+  console.log("12. BM25 negative-clause stripping & CJK 2-gram false-positive regression OK");
 } finally {
   mcp.stdin.end();
   await new Promise((r) => setTimeout(r, 150));

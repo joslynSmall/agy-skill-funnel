@@ -309,42 +309,86 @@ const STOP_WORDS = new Set([
   "还有", "优化", "插件", "时候", "因为", "但是", "就是", "还是", "不要", "不能",
 ]);
 
-export function tokenize(text) {
+const NEGATIVE_CLAUSE_START_RE =
+  /^(?:不用于|不适用于|不含|不包含|不负责|不写|不做|不直接|不调|不生成|不涉及|不处理|不在普通对话|仅在用户显式调用|do\s+not\s+use|don't\s+use|not\s+for|never\s+use|only\s+when\s+explicitly)/i;
+
+const NEGATIVE_SUBCLAUSE_TAIL_RE =
+  /[，,、]\s*(?:也?不用于|也?不适用于|也?不含|也?不包含|也?不负责|也?不写|也?不做|也?不直接|也?不调|也?不生成|也?不在普通对话|仅在用户显式调用|do\s+not\s+use|not\s+for).*$/i;
+
+// Strip explicit negative/exclusion scope clauses for lexical BM25 indexing only.
+// Full original descriptions are preserved for L3 semantic reranking and user display.
+export function stripNegativeScopeClauses(text) {
+  if (typeof text !== "string" || !text.trim()) return "";
+  const clauses = text.split(/([。；;！？!\n]+|(?<=\.)\s+)/);
+  const kept = [];
+  for (let i = 0; i < clauses.length; i += 2) {
+    let clause = (clauses[i] || "").trim();
+    const sep = clauses[i + 1] || "";
+    if (!clause) continue;
+    if (NEGATIVE_CLAUSE_START_RE.test(clause)) continue;
+    clause = clause.replace(NEGATIVE_SUBCLAUSE_TAIL_RE, "").trim();
+    if (clause) kept.push(`${clause}${sep}`);
+  }
+  return kept.join(" ").trim();
+}
+
+function tokenizeWithMeta(text) {
   if (typeof text !== "string" || !text.trim()) return [];
   const lowered = text.toLowerCase();
-  const tokens = [];
+  const out = [];
 
   for (const match of lowered.matchAll(/[a-z0-9][a-z0-9._-]{1,}/g)) {
     const word = match[0];
-    if (!STOP_WORDS.has(word)) tokens.push(word);
+    if (!STOP_WORDS.has(word)) {
+      out.push({ tok: word, kind: "ascii", start: match.index, end: match.index + word.length });
+    }
     if (word.includes("-") || word.includes("_") || word.includes("/") || word.includes(".")) {
+      let offset = match.index;
       for (const part of word.split(/[-_/.]+/)) {
-        if (part.length >= 2 && !STOP_WORDS.has(part)) tokens.push(part);
+        if (part.length >= 2 && !STOP_WORDS.has(part)) {
+          out.push({ tok: part, kind: "ascii", start: offset, end: offset + part.length });
+        }
+        offset += part.length + 1;
       }
     }
   }
 
   for (const match of lowered.matchAll(/[\u4e00-\u9fff]+/g)) {
     const run = match[0];
+    const base = match.index;
     if (run.length === 1) {
-      tokens.push(run);
+      out.push({ tok: run, kind: "cjk", start: base, end: base + 1 });
       continue;
     }
     for (let i = 0; i < run.length - 1; i += 1) {
       const bg = run.slice(i, i + 2);
-      if (!STOP_WORDS.has(bg)) tokens.push(bg);
+      if (!STOP_WORDS.has(bg)) {
+        out.push({ tok: bg, kind: "cjk", start: base + i, end: base + i + 2 });
+      }
     }
     if (run.length <= 4 && !STOP_WORDS.has(run)) {
-      tokens.push(run);
+      out.push({ tok: run, kind: "cjk", start: base, end: base + run.length });
     }
   }
 
-  return tokens;
+  return out;
+}
+
+export function tokenize(text) {
+  return tokenizeWithMeta(text).map((item) => item.tok);
 }
 
 export function rankByBm25(query, documents, getDocText, limit = 8) {
-  const queryTokens = [...new Set(tokenize(query))];
-  if (queryTokens.length === 0 || documents.length === 0) return [];
+  const queryItems = tokenizeWithMeta(query);
+  if (queryItems.length === 0 || documents.length === 0) return [];
+
+  // Keep only the first occurrence span per unique query token so repeated words cannot inflate scores.
+  const queryMetaByTok = new Map();
+  for (const item of queryItems) {
+    if (!queryMetaByTok.has(item.tok)) {
+      queryMetaByTok.set(item.tok, { kind: item.kind, start: item.start, end: item.end });
+    }
+  }
 
   const tokenizedDocs = documents.map((doc) => tokenize(getDocText(doc)));
   const docCount = documents.length;
@@ -370,14 +414,48 @@ export function rankByBm25(query, documents, getDocText, limit = 8) {
 
     let score = 0;
     let matchedTerms = 0;
-    for (const qTok of queryTokens) {
+    let asciiMatches = 0;
+    const cjkHits = [];
+
+    for (const [qTok, meta] of queryMetaByTok.entries()) {
       const freq = tf.get(qTok) || 0;
       if (freq === 0) continue;
       matchedTerms += 1;
       const docFreq = df.get(qTok) || 1;
       const idf = Math.log(1 + (docCount - docFreq + 0.5) / (docFreq + 0.5));
-      score += idf * ((freq * (k1 + 1)) / (freq + k1 * (1 - b + (b * toks.length) / Math.max(1, avgLen))));
+      const termScore = idf * ((freq * (k1 + 1)) / (freq + k1 * (1 - b + (b * toks.length) / Math.max(1, avgLen))));
+      if (meta.kind === "ascii") {
+        score += termScore;
+        asciiMatches += 1;
+      } else {
+        cjkHits.push({ start: meta.start, end: meta.end, score: termScore });
+      }
     }
+
+    // Merge overlapping CJK 2-gram spans (e.g. "本项"+"项目" inside "本项目") so a single
+    // 3-char phrase does not double-count BM25 score or impersonate 2 independent hits.
+    cjkHits.sort((a, b) => a.start - b.start || a.end - b.end);
+    const mergedCjk = [];
+    for (const hit of cjkHits) {
+      const last = mergedCjk[mergedCjk.length - 1];
+      if (last && hit.start < last.end) {
+        last.end = Math.max(last.end, hit.end);
+        last.scores.push(hit.score);
+      } else {
+        mergedCjk.push({ start: hit.start, end: hit.end, scores: [hit.score] });
+      }
+    }
+
+    let cjkIndependentUnits = 0;
+    for (const grp of mergedCjk) {
+      grp.scores.sort((a, b) => b - a);
+      const overlapBonus = grp.scores.slice(1).reduce((sum, val) => sum + val * 0.2, 0);
+      score += grp.scores[0] + overlapBonus;
+      const spanLen = grp.end - grp.start;
+      cjkIndependentUnits += spanLen >= 4 ? Math.floor(spanLen / 2) : 1;
+    }
+
+    const independentMatches = asciiMatches + cjkIndependentUnits;
 
     const docId = String(documents[i].id || "").toLowerCase();
     const exactIdMatch = Boolean(docId && docId.length >= 3 && loweredQuery.includes(docId));
@@ -386,7 +464,7 @@ export function rankByBm25(query, documents, getDocText, limit = 8) {
     }
 
     if (score > 0) {
-      scored.push({ doc: documents[i], score, matchedTerms, exactIdMatch });
+      scored.push({ doc: documents[i], score, matchedTerms, independentMatches, exactIdMatch });
     }
   }
 
